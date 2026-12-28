@@ -17,7 +17,14 @@ const supabaseAnonKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYm
 const { BrowserWindow, ipcMain } = require('electron');
 // 3. Initialize the server
 const server = express();
-server.use(cors({ origin: '*' })); 
+// Every website open in the user's browser can reach localhost, so only LabelPro's own pages are let in.
+const ALLOWED_ORIGIN = /^(https:\/\/(www\.)?barcodecanvas\.com|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?)$/;
+server.use((req, res, next) => {
+    const { origin } = req.headers; // absent when it is not a web page asking
+    if (!origin || ALLOWED_ORIGIN.test(origin)) return next();
+    res.status(403).json({ error: 'This website may not use the LabelPro Bridge.' });
+});
+server.use(cors({ origin: ALLOWED_ORIGIN }));
 server.use(express.json({ limit: '50mb' })); 
 
 // 1. Force the app to be a "Single Instance"
@@ -105,6 +112,10 @@ const validatePrinterName = async (name) => {
             
             res.status(200).json({ 
                 status: 'online', 
+                version: app.getVersion(),
+                // Tells the website that this version draws every row itself (linked QR codes, part-used sheets, blank barcodes,
+                // rules), so it stops sending those jobs to the PDF route.
+                rendersRows: true,
                 printers: printers,
                 pairedUser: identity ? identity.userId : 'NONE'
             });
@@ -165,11 +176,18 @@ const validatePrinterName = async (name) => {
             return res.status(200).json({ success: true, dna: fallbackDna });
         }
 
+        const safePrinter = await validatePrinterName(printer);
+        if (!safePrinter) {
+            console.error("❌ [PROBE] Not a printer on this computer. Using fallback.");
+            return res.status(200).json({ success: true, dna: { dpiX: 300, dpiY: 300, offsetX: 0, offsetY: 0 }, note: "unknown-printer" });
+        }
+
+        // The name goes in as an environment variable, never as part of the command.
         const psScript = `
             try {
                 Add-Type -AssemblyName System.Drawing;
                 $s = New-Object System.Drawing.Printing.PrinterSettings;
-                $s.PrinterName = '${printer}';
+                $s.PrinterName = $env:LABELPRO_PRINTER;
                 if ($s.IsValid) {
                     $p = $s.DefaultPageSettings;
                     $res = $s.PrinterResolution;
@@ -190,7 +208,7 @@ const validatePrinterName = async (name) => {
             }
         `.replace(/\n/g, ' '); 
 
-        exec(`powershell -NoProfile -Command "${psScript}"`, (err, stdout, stderr) => {
+        exec(`powershell -NoProfile -Command "${psScript}"`, { env: { ...process.env, LABELPRO_PRINTER: safePrinter } }, (err, stdout, stderr) => {
             if (err || stderr) {
                 console.error("❌ [PROBE] Hardware inspection failed. Using fallback.");
                 const emergencyDna = { dpiX: 300, dpiY: 300, offsetX: 0, offsetY: 0 };
@@ -240,7 +258,7 @@ server.post('/print-v2h', async (req, res) => {
             const safePrinter = await validatePrinterName(printer);
             if (!safePrinter) return res.status(400).json({ error: 'Printer not found.' });
 
-            const { objects, hardwareDNA, dimensions, batchData, calibration } = dna;
+            const { objects, hardwareDNA, dimensions, batchData, calibration, fontUrls } = dna;
             // Stack the user's saved calibration profile (mm) with the auto-probed hardware
             // margin (0.01mm units -> mm via *0.254), then convert the combined mm offset to px.
             // Mirrors the additive Layer 1 (calibration) + Layer 2 (hardwareDNA) logic already
@@ -299,7 +317,7 @@ server.post('/print-v2h', async (req, res) => {
                 });
             });
 
-            ripWorker.webContents.send('execute-rip', { objects, dimensions, offX, offY, jobId, batchData, hardwareDNA, labelScale });
+            ripWorker.webContents.send('execute-rip', { objects, dimensions, offX, offY, jobId, batchData, fontUrls, labelScale });
 
            
         } catch (err) {
@@ -522,336 +540,8 @@ ripWorker = new BrowserWindow({
         console.log(`[RIP WORKER] ${message}`);
     });
 
-const workerHtml = `
-    <html>
-    <head>
-        <link href="https://fonts.googleapis.com/css2?family=Alex+Brush&display=swap" rel="stylesheet">
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.1/fabric.min.js"></script>
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.5/JsBarcode.all.min.js"></script>
-        <style>
-            @page { margin: 0; size: auto; }
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { background: #fff; }
-
-            /* One div per physical page */
-            .rip-page {
-                position: relative;
-                overflow: hidden;
-                page-break-after: always;
-                page-break-inside: avoid;
-                background: #fff;
-            }
-            .rip-page:last-child { page-break-after: avoid; }
-
-            /* Each label slot is absolutely positioned within its page */
-            .rip-slot {
-                position: absolute;
-                overflow: hidden;
-            }
-
-            /* The SVG from fabric.toSVG() fills the slot exactly.
-               width/height on the <svg> element are overridden to 100%
-               so the viewBox handles all scaling — fully resolution-independent. */
-            .rip-slot svg {
-                display: block;
-                width: 100%;
-                height: 100%;
-            }
-
-            /* Scratch canvas — never printed */
-            canvas { display: none; }
-        </style>
-    </head>
-    <body>
-        <canvas id="labelCanvas"></canvas>
-    </body>
-    <script>
-        const { ipcRenderer } = require('electron');
-
-        const PAGE_SIZES_MM = { a4:[210,297], letter:[215.9,279.4], a5:[148,210], a3:[297,420], tabloid:[279.4,431.8] };
-        // fabric.js object coordinates are in screen pixels (96 DPI = 3.78 px/mm)
-        const SCREEN_PX = 96 / 25.4;
-
-        const GUIDE_IDS = [
-            'guide','safe-guide','bleed-guide','guide-v','guide-h',
-            'ghost-zone','ghost-zone-bg','ghost-zone-text','hole-punch-guide'
-        ];
-
-        document.fonts.load('16px "Alex Brush"').then(() => console.log("RIP: Fonts Primed"));
-
-        // [BARCODE FIX] Local copies of the strip-only value normalizer + invalid-barcode SVG
-        // builder used across the app's other rendering paths (src/utils/barcodeValidation.js
-        // in label-maker-pro) — duplicated here because this worker HTML is a plain <script>,
-        // not an ES module, and can't import from src/. EAN13/EAN8/UPC are strict numeric
-        // formats that JsBarcode validates via its own "valid" callback (never pads/guesses
-        // digits — a value still invalid after stripping formatting noise renders a visible
-        // error box instead of silently vanishing, which used to leave a stale/wrong barcode
-        // printed on the card).
-        const STRICT_NUMERIC_BARCODE_FORMATS_RIP = new Set(['EAN13', 'EAN8', 'UPC']);
-        const normalizeBarcodeValueRip = (value, format) => {
-            const raw = value === null || value === undefined ? '' : String(value);
-            if (!STRICT_NUMERIC_BARCODE_FORMATS_RIP.has(format)) return raw;
-            return raw.replace(/[^0-9]/g, '');
-        };
-        const invalidBarcodeSVGRip = (format) => ({
-            viewBox: '0 0 200 60',
-            inner: '<rect x="1" y="1" width="198" height="58" fill="#fff0f0" stroke="#cc0000" stroke-width="3" stroke-dasharray="6,4"/>' +
-                   '<text x="100" y="34" font-family="Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#cc0000" text-anchor="middle">INVALID ' + (format || 'BARCODE') + '</text>'
-        });
-
-        // Re-render a barcode value to a PNG data URL using JsBarcode.
-        // Called whenever a variable barcode's text changes so the src updates.
-        const renderBarcodeSVG = (value, type, showText) => {
-            try {
-                if (!value) return null;
-                const safeType = (type || 'code128').toUpperCase();
-                let format = 'CODE128';
-                if (safeType.includes('EAN13') || safeType === 'EAN') format = 'EAN13';
-                else if (safeType.includes('EAN8'))  format = 'EAN8';
-                else if (safeType.includes('UPC'))   format = 'UPC';
-                else if (safeType.includes('ITF'))   format = 'ITF14';
-                else if (safeType.includes('CODE39')) format = 'CODE39';
-
-                const renderValue = normalizeBarcodeValueRip(value, format);
-                let isValid = true;
-
-                const svgNode = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-                JsBarcode(svgNode, renderValue, {
-                    format: format,
-                    width: 2,
-                    // [PRINT PARITY] Same bar height / digit size / show-text handling as the app canvas
-                    // (App.jsx) and the browser print path (public/mirror_brain.html). The old 40 / 18 / always-on
-                    // values were stretched into the app's taller barcode box, distorting the digits.
-                    height: 60,        // Bar height
-                    displayValue: showText !== false, // Respect the "Show text" setting
-                    margin: 0,         // FIX: No margin prevents shrinking
-                    fontSize: 20,      // Digit size
-                    valid: (v) => { isValid = v; }
-                });
-
-                if (!isValid) return invalidBarcodeSVGRip(format);
-
-                // Capture the actual dimensions JsBarcode generated
-                const bw = svgNode.getAttribute('width') || "150";
-                const bh = svgNode.getAttribute('height') || "70";
-
-                // Manual concatenation avoids backtick nesting crashes
-                const safeViewBox = svgNode.getAttribute('viewBox') || ("0 0 " + bw + " " + bh);
-
-                return {
-                    viewBox: safeViewBox,
-                    inner: svgNode.innerHTML
-                };
-            } catch (e) {
-                console.warn('Barcode render failed: ' + e.message);
-                return invalidBarcodeSVGRip((type || 'BARCODE').toString().toUpperCase());
-            }
-        };
-
-        ipcRenderer.on('clear-rip', () => {
-            document.body.innerHTML = '<canvas id="labelCanvas" style="display:none;"></canvas>';
-        });
-
-        ipcRenderer.on('execute-rip', async (event, payload) => {
-            let { objects, dimensions, offX, offY, jobId, batchData, labelScale } = payload;
-            const slotScale = (labelScale ?? 100) / 100;
-            try {
-                if (typeof objects === 'string') objects = JSON.parse(objects);
-                if (objects && objects.objects) objects = objects.objects;
-
-                const cols          = dimensions.cols || 1;
-                const rows          = dimensions.rows || 1;
-                const labelsPerPage = cols * rows;
-
-                // ── PAGE SIZE (mm) ───────────────────────────────────────────────────
-                let pW, pH;
-                if (Array.isArray(dimensions.pageFormat)) {
-                    [pW, pH] = dimensions.pageFormat;
-                } else if (typeof dimensions.pageFormat === 'string' && PAGE_SIZES_MM[dimensions.pageFormat.toLowerCase()]) {
-                    [pW, pH] = PAGE_SIZES_MM[dimensions.pageFormat.toLowerCase()];
-                } else {
-                    pW = dimensions.pageWidth  || 210;
-                    pH = dimensions.pageHeight || 297;
-                }
-
-                // ── LABEL GEOMETRY (mm) ──────────────────────────────────────────────
-                // SVG is resolution-independent — all positioning is in mm, no DPI needed.
-                const labelWmm  = dimensions.width;
-                const labelHmm  = dimensions.height;
-                const xMarginMm = dimensions.x_margin || 0;
-                const yMarginMm = dimensions.y_margin || 0;
-                const xGapMm    = dimensions.x_gap    || 0;
-                const yGapMm    = dimensions.y_gap    || 0;
-
-                // Hardware offset: offX/offY arrive in screen pixels from the main process.
-                // Convert to mm for SVG positioning.
-                const offXmm = (offX || 0) / SCREEN_PX;
-                const offYmm = (offY || 0) / SCREEN_PX;
-
-                // ── LABEL CANVAS (screen-pixel size — matches fabric.js coord space) ─
-                // toSVG() exports with a viewBox matching these pixel dimensions,
-                // so placing the SVG in a CSS mm-sized slot scales it correctly.
-                const labelWpx = Math.ceil(labelWmm * SCREEN_PX);
-                const labelHpx = Math.ceil(labelHmm * SCREEN_PX);
-
-                // ── HELPER: apply one CSV row's variable data ────────────────────────
-                const applyRow = (rowData) =>
-                    objects
-                        .filter(o => !GUIDE_IDS.includes(o.id))
-                        .map(obj => {
-                            if (obj.isVariable && obj.variableName && rowData) {
-                                const val = rowData[obj.variableName];
-                                if (val !== undefined && val !== null) return { ...obj, text: String(val) };
-                            }
-                            return { ...obj };
-                        });
-
-                // ── RESET DOM ────────────────────────────────────────────────────────
-                document.body.innerHTML = '<canvas id="labelCanvas" style="display:none;"></canvas>';
-
-                // Fabric canvas created after DOM reset so the element reference is valid
-                const labelEl = document.getElementById('labelCanvas');
-                labelEl.width  = labelWpx;
-                labelEl.height = labelHpx;
-                const lc = new fabric.StaticCanvas(labelEl, {
-                    width: labelWpx, height: labelHpx, enableRetinaScaling: false
-                });
-
-                // ── PAGINATION LOOP ──────────────────────────────────────────────────
-                const totalPages = Math.ceil(batchData.length / labelsPerPage);
-
-                for (let page = 0; page < totalPages; page++) {
-                    const pageDiv = document.createElement('div');
-                    pageDiv.className = 'rip-page';
-                    pageDiv.style.width  = pW + 'mm';
-                    pageDiv.style.height = pH + 'mm';
-
-                    for (let slot = 0; slot < labelsPerPage; slot++) {
-                        const batchIdx = page * labelsPerPage + slot;
-                        if (batchIdx >= batchData.length) break;
-
-                        const labelObjs = applyRow(batchData[batchIdx]);
-
-                        // Variable linear barcodes are fabric.Group objects made of rect+text
-                        // children — there is no image src to update. Exclude them from the
-                        // fabric render and re-inject as fresh JsBarcode SVG elements instead.
-                        const isVarBC = (o) => (o.isBarcode && !o.isQrCode &&
-                            o.barcodeType !== 'datamatrix' && o.isVariable && o.text);
-                        const varBarcodes = labelObjs.filter(isVarBC);
-                        const fabricObjs  = labelObjs.filter((o) => !isVarBC(o));
-
-                        // Load non-barcode objects into fabric and export SVG
-                        await new Promise(resolve => {
-                            lc.clear();
-                            lc.loadFromJSON({ objects: fabricObjs }, () => {
-                                lc.getObjects().forEach(o => {
-                                    if (!o.type || !o.type.includes('text')) return;
-                                    o.initDimensions();
-                                    // [PRINT PARITY] Same shrink-to-fit as the browser renderer
-                                    // (mirror_brain.html): if text spills past the label edge,
-                                    // reduce the font a point at a time (min 6pt) until it fits.
-                                    let bail = 0;
-                                    while ((o.width > (labelWpx + 2) || (o.top + o.height) > (labelHpx + 2)) && o.fontSize > 6 && bail < 20) {
-                                        o.set('fontSize', o.fontSize - 1);
-                                        o.initDimensions();
-                                        o.setCoords();
-                                        bail++;
-                                    }
-                                });
-                                lc.renderAll();
-                                resolve();
-                            });
-                        });
-
-                        // fabric.toSVG() produces a complete, self-contained SVG with
-                        // a viewBox matching the label's pixel dimensions. Placed inside
-                        // a CSS mm-sized slot, Chromium scales it to the exact physical
-                        // true vector, no rasterisation, no DPI dependency.
-                        let svgString = lc.toSVG();
-
-                        // Inject each variable barcode as a JsBarcode vector SVG
-                      // FIX 2: Use "overflow=visible" to ensure numbers aren't clipped
-                        for (const bc of varBarcodes) {
-                            try {
-                                const svgData = renderBarcodeSVG(bc.text, bc.barcodeType, bc.barcodeShowText);
-                                if (svgData) {
-                                    const sX = bc.scaleX || 1, sY = bc.scaleY || 1;
-                                    const objW = (bc.width  || 100) * sX;
-                                    const objH = (bc.height || 50)  * sY;
-                                    let tlX = bc.left || 0, tlY = bc.top || 0;
-                                    
-                                    if ((bc.originX || 'left') === 'center') tlX -= objW / 2;
-                                    if ((bc.originY || 'top')  === 'center') tlY -= objH / 2;
-                                    
-                                    // preserveAspectRatio="none" stretches the vector to fill your box exactly
-                                    const nestedSvgTag = '<svg x="' + Math.round(tlX) + '" y="' + Math.round(tlY) +
-                                        '" width="' + Math.round(objW) + '" height="' + Math.round(objH) +
-                                        '" viewBox="' + svgData.viewBox + '" preserveAspectRatio="none" overflow="visible">' + 
-                                        svgData.inner + '</svg>';
-                                        
-                                    const lastClose = svgString.lastIndexOf('</svg>');
-                                    if (lastClose !== -1) {
-                                        svgString = svgString.slice(0, lastClose) + nestedSvgTag + '</svg>';
-                                    }
-                                }
-                            } catch(e) {
-                                console.warn('[RIP] BC inject failed: ' + e.message);
-                            }
-                        }
-
-                        const col   = slot % cols;
-                        const row   = Math.floor(slot / cols);
-                        const xMm   = xMarginMm + col * (labelWmm + xGapMm) + offXmm;
-                        const yMm   = yMarginMm + row * (labelHmm + yGapMm) + offYmm;
-
-                        const slotDiv = document.createElement('div');
-                        slotDiv.className    = 'rip-slot';
-                        slotDiv.style.left   = xMm + 'mm';
-                        slotDiv.style.top    = yMm + 'mm';
-                        // Only the printed content size is scaled, not the grid pitch (xMm/yMm
-                        // above use unscaled labelWmm/labelHmm) — matches mirror_brain.html so
-                        // both print paths apply calibration scale identically.
-                        slotDiv.style.width  = (labelWmm * slotScale) + 'mm';
-                        slotDiv.style.height = (labelHmm * slotScale) + 'mm';
-                        slotDiv.innerHTML    = svgString;
-
-                        // Override the SVG's pixel width/height so CSS controls the size
-                        const svgEl = slotDiv.querySelector('svg');
-                        if (svgEl) {
-                            svgEl.setAttribute('width',  '100%');
-                            svgEl.setAttribute('height', '100%');
-                            // Label canvas size is rounded up to whole px, so the viewBox can differ in shape from the mm slot;
-                            // default 'meet' then shrinks the label ~0.7%. Stretch to the slot instead (matches mirror_brain.html).
-                            svgEl.setAttribute('preserveAspectRatio', 'none');
-                            // The design is laid out at 3.78 px/mm but the canvas above is rounded UP to whole px (e.g. 241 for 240.03).
-                            // Use the exact size as the viewBox so 63.5mm of design fills exactly the 63.5mm slot (no ~0.4% shrink).
-                            svgEl.setAttribute('viewBox', '0 0 ' + (labelWmm * 3.78) + ' ' + (labelHmm * 3.78));
-                        }
-
-                        pageDiv.appendChild(slotDiv);
-                    }
-
-                    document.body.appendChild(pageDiv);
-                }
-
-                lc.dispose();
-                console.log('RIP: SVG Ready — ' + totalPages + ' page(s), ' + batchData.length + ' label(s)');
-
-                // One frame for Chromium to lay out the SVG DOM before printing
-                requestAnimationFrame(() => setTimeout(() => ipcRenderer.send('rip-ready-' + jobId), 300));
-
-            } catch (err) {
-                console.error('WORKER ERROR: ' + err.message);
-                ipcRenderer.send('rip-error-' + jobId, err.message);
-            }
-        });
-    </script>
-    </html>
-`;
-
-    const workerPath = path.join(app.getPath('userData'), 'rip_worker.html');
-    fs.writeFileSync(workerPath, workerHtml);
-    ripWorker.loadFile(workerPath);
+    // The page that draws the labels, with its libraries in vendor/.
+    ripWorker.loadFile(path.join(__dirname, 'rip_worker.html'));
 });
 
 app.on('window-all-closed', (e) => e.preventDefault());
